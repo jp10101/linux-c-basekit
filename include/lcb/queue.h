@@ -1,13 +1,13 @@
 #ifndef LCB_QUEUE_H
 #define LCB_QUEUE_H
 
+#include "lcb/wait.h"
+
 #include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define LCB_WAIT_FOREVER (-1)
 
 typedef struct lcb_queue lcb_queue_t;
 
