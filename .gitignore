@@ -1,0 +1,9 @@
+/build*/
+/install/
+/cmake-build-*/
+/.cache/
+/compile_commands.json
+*.gcda
+*.gcno
+*.info
+*.bin
