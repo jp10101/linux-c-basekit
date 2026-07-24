@@ -18,6 +18,7 @@ ctest --test-dir "${build_directory}" --output-on-failure
     "${build_directory}/recording.bin"
 test "$(stat -c %s "${build_directory}/recording.bin")" -eq 262144
 "${build_directory}/examples/ring_buffer_pipeline"
+"${build_directory}/examples/lock_diagnostics"
 
 cppcheck \
     --enable=warning,style,performance,portability \
@@ -26,4 +27,5 @@ cppcheck \
     --std=c11 \
     -I "${project_root}/include" \
     "${project_root}/src" \
-    "${project_root}/examples"
+    "${project_root}/examples" \
+    "${project_root}/benchmarks"

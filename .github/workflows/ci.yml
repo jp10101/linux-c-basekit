@@ -22,6 +22,7 @@ jobs:
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Debug
+          -DLCB_BUILD_BENCHMARKS=ON
           -DLCB_ENABLE_SANITIZERS=ON
       - name: Build
         run: cmake --build build
@@ -32,6 +33,7 @@ jobs:
           ./build/examples/recorder_pipeline build/recording.bin
           test "$(stat -c %s build/recording.bin)" -eq 262144
           ./build/examples/ring_buffer_pipeline
+          ./build/examples/lock_diagnostics
 
   static-analysis:
     runs-on: ubuntu-latest
@@ -47,4 +49,4 @@ jobs:
           --inline-suppr
           --std=c11
           -I include
-          src examples
+          src examples benchmarks

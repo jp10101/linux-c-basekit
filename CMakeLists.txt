@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     linux_c_basekit
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Interview-ready Linux C building blocks"
     LANGUAGES C
 )
@@ -15,6 +15,7 @@ find_package(Threads REQUIRED)
 
 option(LCB_BUILD_TESTS "Build tests" ${BUILD_TESTING})
 option(LCB_BUILD_EXAMPLES "Build examples" ON)
+option(LCB_BUILD_BENCHMARKS "Build reproducible performance benchmarks" OFF)
 option(LCB_ENABLE_COVERAGE "Enable GCC/Clang coverage instrumentation" OFF)
 option(LCB_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
@@ -24,6 +25,7 @@ add_library(
     src/fd.c
     src/frame.c
     src/io.c
+    src/lock_diag.c
     src/net.c
     src/queue.c
     src/ring_buffer.c
@@ -77,6 +79,10 @@ endif()
 
 if(LCB_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(LCB_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
 endif()
 
 install(

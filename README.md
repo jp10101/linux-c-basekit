@@ -16,6 +16,7 @@ Linux、C11、pthread 和 CMake。
 | `frame` | TCP 无消息边界、半包、粘包、恶意长度 | 12 字节网络序帧头，分配前检查最大负载 |
 | `queue` | 生产者/消费者、背压、退出竞态 | 有界 FIFO，`while` 等待，单调时钟超时，可关闭并排空 |
 | `ring_buffer` | 变长记录、零拷贝读写、尾部回绕 | `reserve/commit`、`acquire/release`，双重 mmap 提供连续视图 |
+| `lock_diag` | 偶发死锁、长时间锁竞争、锁顺序反转 | 持有者/等待者上下文、等待图、backtrace、运行时快照 |
 | `fd` | 非阻塞、`CLOEXEC`、epoll 注册 | 修改标志时保留已有位，统一 errno 风格 |
 | `waker` | 跨线程唤醒 epoll | 非阻塞 `eventfd`，通知可聚合 |
 | `safe_size` | `realloc`、缓冲区和对齐计算溢出 | 加法、乘法及 2 的幂对齐检查 |
@@ -41,6 +42,19 @@ ctest --test-dir build --output-on-failure
 ```bash
 ./scripts/coverage.sh
 ```
+
+可选锁性能基准（Release 构建，默认不参与普通构建）：
+
+```bash
+cmake -S . -B build-benchmark -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLCB_BUILD_BENCHMARKS=ON
+cmake --build build-benchmark
+./build-benchmark/benchmarks/lock_diag_benchmark 500000 4 5
+```
+
+基准会比较无竞争、同锁竞争和独立锁并行场景。测量方法、当前参考结果及适用边界见
+[`docs/lock-diagnostics.zh-CN.md`](docs/lock-diagnostics.zh-CN.md)。
 
 ## 使用示例
 
@@ -107,6 +121,32 @@ lcb_ring_buffer_release(ring);
 ```bash
 ./build/examples/ring_buffer_pipeline
 ```
+
+锁诊断模块在调用点自动记录文件、函数和行号。实际等待环可以选择 fail-fast，
+潜在的锁顺序反转只报警而不改变加锁结果：
+
+```c
+lcb_lock_diag_config_t config;
+lcb_lock_diag_default_config(&config);
+config.wait_warning_ms = 100;
+config.capture_backtrace = true;
+config.fail_fast_on_deadlock = true;
+lcb_lock_diag_configure(&config);
+
+lcb_diag_mutex_t *state_lock = NULL;
+lcb_diag_mutex_create("recorder-state", &state_lock);
+
+int error = lcb_diag_mutex_lock(state_lock, 500);
+if (error == 0) {
+    update_state();
+    lcb_diag_mutex_unlock(state_lock);
+}
+lcb_diag_mutex_destroy(state_lock);
+```
+
+它还支持读写锁、运行时线程/持锁快照、长等待回调，以及 GCC/Clang 下的
+`LCB_DIAG_MUTEX_GUARD` 作用域自动解锁。完整设计、性能取舍和能力边界见
+[`docs/lock-diagnostics.zh-CN.md`](docs/lock-diagnostics.zh-CN.md)。
 
 ## 记录流水线示例
 
