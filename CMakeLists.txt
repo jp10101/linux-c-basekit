@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     linux_c_basekit
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Interview-ready Linux C building blocks"
     LANGUAGES C
 )
@@ -24,6 +24,7 @@ add_library(
     src/fd.c
     src/frame.c
     src/io.c
+    src/lock_diag.c
     src/net.c
     src/queue.c
     src/ring_buffer.c

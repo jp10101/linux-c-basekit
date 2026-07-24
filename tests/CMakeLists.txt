@@ -33,3 +33,5 @@ target_link_options(
 lcb_add_test(test_net test_net.c)
 target_link_options(test_net PRIVATE -Wl,--wrap=send)
 lcb_add_test(test_ring_buffer test_ring_buffer.c)
+lcb_add_test(test_lock_diag test_lock_diag.c)
+target_link_options(test_lock_diag PRIVATE -rdynamic)
