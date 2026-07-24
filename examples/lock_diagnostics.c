@@ -65,19 +65,19 @@ int main(void) {
         return 1;
     }
 
-    /* First observed order: dma-queue -> disk-state. */
+    /* 首次观察到的顺序：dma-queue -> disk-state。 */
     lcb_diag_mutex_lock(queue_lock, LCB_WAIT_FOREVER);
     lcb_diag_mutex_lock(disk_lock, LCB_WAIT_FOREVER);
     lcb_diag_mutex_unlock(disk_lock);
     lcb_diag_mutex_unlock(queue_lock);
 
-    /* Reverse order is still allowed, but emits an inversion warning. */
+    /* 反向获取仍会成功，但会提前报告潜在的锁顺序反转。 */
     lcb_diag_mutex_lock(disk_lock, LCB_WAIT_FOREVER);
     lcb_diag_mutex_lock(queue_lock, LCB_WAIT_FOREVER);
     lcb_diag_mutex_unlock(queue_lock);
     lcb_diag_mutex_unlock(disk_lock);
 
-    /* A waiter reports who owns disk-state and where it was acquired. */
+    /* 等待超过阈值后，事件会指出 disk-state 的持有者和最初获取位置。 */
     lcb_diag_mutex_lock(disk_lock, LCB_WAIT_FOREVER);
     waiter_context.mutex = disk_lock;
     if (pthread_create(&waiter, NULL, wait_for_disk_state, &waiter_context) != 0) {

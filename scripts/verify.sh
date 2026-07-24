@@ -27,4 +27,5 @@ cppcheck \
     --std=c11 \
     -I "${project_root}/include" \
     "${project_root}/src" \
-    "${project_root}/examples"
+    "${project_root}/examples" \
+    "${project_root}/benchmarks"

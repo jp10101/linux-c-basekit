@@ -16,6 +16,12 @@ enum { INITIAL_HELD_CAPACITY = 8, WAIT_POLL_MAX_MS = 100, DEADLOCK_SCAN_MAX = 64
 typedef struct lcb_lock_metadata lcb_lock_metadata_t;
 typedef struct lcb_thread_state lcb_thread_state_t;
 
+/*
+ * 运行时模型包含两类有向边：
+ *   1. 实时等待图：线程 -> 等待锁 -> 冲突持有线程，用于确认已经形成的死锁环；
+ *   2. 历史顺序图：持有 A 时成功获得 B，就记录 A -> B，用于提前发现顺序反转。
+ * 两张图都由 registry.mutex 保护；业务锁本身永远不能充当诊断元数据锁。
+ */
 typedef struct {
     lcb_lock_metadata_t *lock;
     lcb_lock_mode_t mode;
@@ -40,6 +46,11 @@ struct lcb_diag_rwlock {
     lcb_lock_metadata_t metadata;
 };
 
+/*
+ * 每个参与诊断的线程拥有一份 TLS 状态。held 数组只记录该线程当前持有的封装锁，
+ * waiting_* 同一时刻最多描述一条等待边。这样沿“等待锁的冲突持有者”递归即可
+ * 构建 wait-for graph，而不需要解析 pthread 的私有内部结构。
+ */
 struct lcb_thread_state {
     pthread_t pthread_id;
     uint64_t thread_id;
@@ -64,6 +75,10 @@ typedef struct lcb_order_edge {
     struct lcb_order_edge *next;
 } lcb_order_edge_t;
 
+/*
+ * 注册表锁只保护短小的内存元数据操作。事件回调、符号解析以及原生锁的阻塞等待
+ * 都必须在释放它之后进行，否则诊断库本身可能成为全局死锁源。
+ */
 typedef struct {
     pthread_mutex_t mutex;
     pthread_key_t thread_key;
@@ -116,6 +131,10 @@ static int monotonic_now(struct timespec *now) {
     return 0;
 }
 
+/*
+ * 等待时长使用 CLOCK_MONOTONIC，避免系统时间校准导致时长倒退；pthread 的
+ * timedlock API 接收 CLOCK_REALTIME 绝对时间，因此每个短等待片段单独换算 deadline。
+ */
 static uint64_t elapsed_ms(const struct timespec *start, const struct timespec *end) {
     int64_t seconds = (int64_t)end->tv_sec - (int64_t)start->tv_sec;
     int64_t nanoseconds = (int64_t)end->tv_nsec - (int64_t)start->tv_nsec;
@@ -190,8 +209,8 @@ static void thread_state_destroy(void *value) {
     preserve_state = state->held_count > 0U;
     if (preserve_state) {
         /*
-         * A native mutex remains locked when its owner exits. Keep the last
-         * acquisition context visible instead of erasing the evidence.
+         * 线程退出不会自动释放普通 pthread mutex。此时不能销毁 TLS 记录，否则
+         * 现场最重要的“最后持有者和获取位置”会消失；故意保留到进程结束。
          */
         state->exited = true;
         clear_waiting_locked(state);
@@ -238,6 +257,7 @@ static lcb_thread_state_t *get_thread_state(void) {
     }
 
     pthread_mutex_lock(&registry.mutex);
+    /* 先完成 TLS 绑定再加入全局链表，快照不会看到尚未初始化完整的线程状态。 */
     state->next = registry.threads;
     registry.threads = state;
     pthread_mutex_unlock(&registry.mutex);
@@ -284,6 +304,10 @@ static bool modes_conflict(lcb_lock_kind_t kind, lcb_lock_mode_t requested,
     return requested == LCB_LOCK_MODE_WRITE || held == LCB_LOCK_MODE_WRITE;
 }
 
+/*
+ * mutex 的任意持有者都会阻塞新请求；rwlock 只有“写请求”或“已有写持有者”时
+ * 才冲突。该判断同时服务于长等待持有者列表和真实死锁环搜索。
+ */
 static bool thread_blocks_lock_locked(const lcb_thread_state_t *thread,
                                       const lcb_lock_metadata_t *lock,
                                       lcb_lock_mode_t requested,
@@ -364,6 +388,10 @@ static bool find_wait_cycle_locked(lcb_thread_state_t *current,
     append_step(event, current, current->waiting_lock, current->waiting_mode,
                 current->waiting_site);
 
+    /*
+     * 从当前线程等待的锁出发，枚举所有冲突持有者。若某个持有者最终又等待
+     * origin 持有的锁，就得到完整等待环。分支搜索失败时回退事件链长度。
+     */
     for (owner = registry.threads; owner != NULL; owner = owner->next) {
         if (!thread_blocks_lock_locked(owner, current->waiting_lock,
                                        current->waiting_mode, NULL)) {
@@ -397,6 +425,7 @@ static void build_long_wait_event_locked(const lcb_thread_state_t *waiter,
     initialize_event_locked(event, LCB_LOCK_EVENT_WAIT_LONG, waited_ms);
     append_step(event, waiter, waiter->waiting_lock, waiter->waiting_mode,
                 waiter->waiting_site);
+    /* 一个写锁请求可能同时被多个读持有者阻塞，因此不能只记录第一个 owner。 */
     for (owner = registry.threads; owner != NULL; owner = owner->next) {
         held = NULL;
         if (thread_blocks_lock_locked(owner, waiter->waiting_lock, waiter->waiting_mode,
@@ -438,6 +467,7 @@ static bool order_path_exists_locked(const lcb_lock_metadata_t *from,
         }
     }
     visited[visited_count] = from;
+    /* 顺序边通常远少于业务操作次数，DFS 只在成功嵌套获取锁时执行。 */
     for (edge = registry.order_edges; edge != NULL; edge = edge->next) {
         if (edge->from == from &&
             order_path_exists_locked(edge->to, to, visited, visited_count + 1U)) {
@@ -478,6 +508,10 @@ static bool record_acquisition_locked(lcb_thread_state_t *thread,
             lcb_held_lock_t *held = &thread->held[index];
 
             memset(visited, 0, sizeof(visited));
+            /*
+             * 即将新增 held -> lock；若历史图已经存在 lock -> held 的路径，
+             * 新边会闭环，因此先上报顺序反转，再保存本次真实观察到的顺序。
+             */
             if (!has_event && held->lock != lock &&
                 order_path_exists_locked(lock, held->lock, visited, 0U)) {
                 initialize_event_locked(order_event, LCB_LOCK_EVENT_ORDER_INVERSION,
@@ -547,6 +581,10 @@ static int begin_wait(lcb_thread_state_t *thread, lcb_lock_metadata_t *lock,
     thread->waiting_mode = mode;
     thread->waiting_site = site;
     thread->waiting_since = *now;
+    /*
+     * backtrace 只在 trylock 已确认存在竞争后采集。无竞争快路径不会调用
+     * backtrace()，默认配置也关闭该选项。
+     */
     if (registry.config.capture_backtrace) {
         int frame_count = backtrace(thread->waiting_backtrace, LCB_LOCK_BACKTRACE_MAX);
         thread->waiting_backtrace_size = frame_count > 0 ? (size_t)frame_count : 0U;
@@ -563,6 +601,7 @@ static int begin_wait(lcb_thread_state_t *thread, lcb_lock_metadata_t *lock,
         callback_user_data = registry.config.callback_user_data;
     }
     if (fail_fast) {
+        /* fail-fast 不进入原生阻塞等待，必须同步撤销刚登记的等待边。 */
         clear_waiting_locked(thread);
     }
     pthread_mutex_unlock(&registry.mutex);
@@ -599,8 +638,8 @@ static int finish_acquisition(lcb_thread_state_t *thread, lcb_lock_metadata_t *l
 
     if (error != 0) {
         /*
-         * The native lock is already held. Preserve lock semantics even if the
-         * diagnostic clock is unavailable; timing fields degrade to zero.
+         * 此时原生锁已经成功获取。即使诊断时钟异常，也不能把成功改报为失败，
+         * 否则调用方会认为未持锁而遗漏 unlock；仅把持有时长降级为从 0 计算。
          */
         memset(&now, 0, sizeof(now));
     }
@@ -662,6 +701,7 @@ static int lock_with_diagnostics(void *native, lcb_lock_metadata_t *lock,
 
     error = try_lock(native);
     if (error == 0) {
+        /* 无竞争路径不进入 timedlock 循环，也不采集等待 backtrace。 */
         return finish_acquisition(thread, lock, mode, site);
     }
     if (error != EBUSY) {
@@ -686,6 +726,11 @@ static int lock_with_diagnostics(void *native, lcb_lock_metadata_t *lock,
     pthread_mutex_unlock(&registry.mutex);
     next_report = warning_ms == 0U ? UINT64_MAX : warning_ms;
 
+    /*
+     * 竞争路径把一次长阻塞拆成最长 100 ms 的 timedlock 片段。这样即使没有
+     * 形成等待环（例如持有者卡在 I/O），库仍能按阈值持续报告现场；业务超时
+     * 始终用单调时钟累计判断，不受 CLOCK_REALTIME 跳变影响。
+     */
     for (;;) {
         uint64_t elapsed;
         uint64_t poll_ms;
@@ -900,6 +945,10 @@ int lcb_lock_diag_snapshot(lcb_lock_thread_snapshot_t *threads, size_t capacity,
     }
 
     pthread_mutex_lock(&registry.mutex);
+    /*
+     * 快照只复制固定大小的值和静态源码字符串指针，不在注册表锁内分配内存。
+     * 它表示调用瞬间的诊断视图，不是阻止业务线程继续运行的一致性屏障。
+     */
     for (thread = registry.threads; thread != NULL; thread = thread->next) {
         lcb_lock_thread_snapshot_t *snapshot;
 
@@ -1037,8 +1086,6 @@ int lcb_diag_mutex_unlock_at(lcb_diag_mutex_t *mutex, lcb_lock_site_t site) {
     lcb_thread_state_t *thread;
     const lcb_held_lock_t *held;
     lcb_lock_event_t event;
-    lcb_lock_event_callback_t callback;
-    void *callback_user_data;
     int error;
 
     if (mutex == NULL || site.file == NULL || site.function == NULL) {
@@ -1051,6 +1098,9 @@ int lcb_diag_mutex_unlock_at(lcb_diag_mutex_t *mutex, lcb_lock_site_t site) {
     pthread_mutex_lock(&registry.mutex);
     held = find_held_lock_locked(thread, &mutex->metadata);
     if (held == NULL) {
+        lcb_lock_event_callback_t callback;
+        void *callback_user_data;
+
         build_misuse_event_locked(thread, &mutex->metadata, site, &event);
         callback = registry.config.callback;
         callback_user_data = registry.config.callback_user_data;
@@ -1060,6 +1110,11 @@ int lcb_diag_mutex_unlock_at(lcb_diag_mutex_t *mutex, lcb_lock_site_t site) {
     }
     pthread_mutex_unlock(&registry.mutex);
 
+    /*
+     * 先让 pthread 完成真实解锁，再删除诊断持有记录。两步之间等待者即使已经
+     * 获得原生锁，也会被 registry.mutex 串行化，最终看到先删旧 owner、再加新
+     * owner 的确定顺序。
+     */
     error = pthread_mutex_unlock(&mutex->native);
     if (error != 0) {
         return error;
@@ -1146,8 +1201,6 @@ int lcb_diag_rwlock_unlock_at(lcb_diag_rwlock_t *rwlock, lcb_lock_site_t site) {
     lcb_thread_state_t *thread;
     const lcb_held_lock_t *held;
     lcb_lock_event_t event;
-    lcb_lock_event_callback_t callback;
-    void *callback_user_data;
     int error;
 
     if (rwlock == NULL || site.file == NULL || site.function == NULL) {
@@ -1160,6 +1213,9 @@ int lcb_diag_rwlock_unlock_at(lcb_diag_rwlock_t *rwlock, lcb_lock_site_t site) {
     pthread_mutex_lock(&registry.mutex);
     held = find_held_lock_locked(thread, &rwlock->metadata);
     if (held == NULL) {
+        lcb_lock_event_callback_t callback;
+        void *callback_user_data;
+
         build_misuse_event_locked(thread, &rwlock->metadata, site, &event);
         callback = registry.config.callback;
         callback_user_data = registry.config.callback_user_data;
@@ -1169,6 +1225,7 @@ int lcb_diag_rwlock_unlock_at(lcb_diag_rwlock_t *rwlock, lcb_lock_site_t site) {
     }
     pthread_mutex_unlock(&registry.mutex);
 
+    /* 与 mutex 相同：真实解锁成功后再移除本线程的读/写持有记录。 */
     error = pthread_rwlock_unlock(&rwlock->native);
     if (error != 0) {
         return error;

@@ -43,6 +43,19 @@ ctest --test-dir build --output-on-failure
 ./scripts/coverage.sh
 ```
 
+可选锁性能基准（Release 构建，默认不参与普通构建）：
+
+```bash
+cmake -S . -B build-benchmark -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLCB_BUILD_BENCHMARKS=ON
+cmake --build build-benchmark
+./build-benchmark/benchmarks/lock_diag_benchmark 500000 4 5
+```
+
+基准会比较无竞争、同锁竞争和独立锁并行场景。测量方法、当前参考结果及适用边界见
+[`docs/lock-diagnostics.zh-CN.md`](docs/lock-diagnostics.zh-CN.md)。
+
 ## 使用示例
 
 可靠偏移写不会假设一次 `pwrite()` 完成全部数据：

@@ -15,6 +15,7 @@ find_package(Threads REQUIRED)
 
 option(LCB_BUILD_TESTS "Build tests" ${BUILD_TESTING})
 option(LCB_BUILD_EXAMPLES "Build examples" ON)
+option(LCB_BUILD_BENCHMARKS "Build reproducible performance benchmarks" OFF)
 option(LCB_ENABLE_COVERAGE "Enable GCC/Clang coverage instrumentation" OFF)
 option(LCB_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
@@ -78,6 +79,10 @@ endif()
 
 if(LCB_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(LCB_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
 endif()
 
 install(
